@@ -1,10 +1,10 @@
-import * as aws from 'aws-sdk';
+import {GetObjectCommand, paginateListObjectsV2, S3Client} from '@aws-sdk/client-s3';
 import * as core from '@actions/core';
 import {getInputs, S3Inputs, setOutputs} from './io-helper';
-import {Body, ListObjectsV2Output, ObjectList, StartAfter} from 'aws-sdk/clients/s3';
 import * as fs from 'fs';
 import {Readable} from 'stream';
 import path from 'path';
+import {StreamingBlobPayloadOutputTypes} from '@smithy/types';
 
 function checkKey(key?: string, prefix?: string): boolean {
   if (key != null) {
@@ -33,7 +33,7 @@ function createFolder(file: string) {
   }
 }
 
-function saveFile(file: string, body?: Body): boolean {
+function saveFile(file: string, body?: StreamingBlobPayloadOutputTypes): boolean {
   core.debug(`Downloading file ${file}`);
   createFolder(file);
   if (typeof body === 'string' || body instanceof Uint8Array || body instanceof Buffer) {
@@ -57,28 +57,31 @@ function saveFile(file: string, body?: Body): boolean {
   try {
     const inputs: S3Inputs = getInputs();
 
-    aws.config.update({
+    const s3 = new S3Client({
       credentials: {
         accessKeyId: inputs.awsAccessKeyId,
         secretAccessKey: inputs.awsSecretAccessKey,
       },
-      region: inputs.awsRegion
+      region: inputs.awsRegion,
     });
-    const s3 = new aws.S3({signatureVersion: 'v4'});
 
     const outputs: any = {
       succeeded: 0,
       failed: 0
     };
-    let startAfter: StartAfter | undefined = undefined;
-    let objects: ListObjectsV2Output | undefined;
-    do {
-      objects = await s3.listObjectsV2({
+    const paginator = paginateListObjectsV2(
+      {
+        client: s3,
+        pageSize: 500
+      },
+      {
         Bucket: inputs.awsBucket,
-        Prefix: inputs.source,
-        StartAfter: startAfter
-      }).promise();
-      const contents: ObjectList = objects.Contents ?? [];
+        Prefix: inputs.target
+      },
+    );
+
+    for await (const page of paginator) {
+      const contents = page.Contents ?? [];
 
       for (const content of contents) {
         if (checkKey(content?.Key, inputs.source)) {
@@ -86,10 +89,12 @@ function saveFile(file: string, body?: Body): boolean {
             core.warning(`Can't download file "${content.Key}"`);
             outputs.failed++;
           } else {
-            const object = await s3.getObject({
-              Bucket: inputs.awsBucket,
-              Key: content.Key!
-            }).promise();
+            const object = await s3.send(
+              new GetObjectCommand({
+                Bucket: inputs.awsBucket,
+                Key: content.Key!
+              }),
+            );
 
             const file = path.join(
               inputs.target.endsWith('/') ? inputs.target : inputs.target + '/',
@@ -104,14 +109,7 @@ function saveFile(file: string, body?: Body): boolean {
           }
         }
       }
-
-      if (objects.MaxKeys != null &&
-        objects.MaxKeys === objects.KeyCount &&
-        objects.KeyCount === contents.length &&
-        contents.length > 0) {
-        startAfter = objects.Contents?.at(-1)?.Key;
-      }
-    } while (startAfter != null);
+    }
 
     core.info(`Downloaded files from ${inputs.source} to ${inputs.target}.`);
     setOutputs(outputs);
